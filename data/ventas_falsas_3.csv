@@ -1,0 +1,11 @@
+fecha,producto,categoria,ciudad,unidades,precio_unitario,canal,vendedor
+2026-05-14,Mouse Inalámbrico,Accesorios,Sevilla,240,19,Online,Lucía Torres
+2026-05-02,Laptop Pro 14,Electrónica,Madrid,32,1199,Distribuidor,María Gil
+2026-05-21,Webcam HD,Accesorios,Barcelona,210,52,Marketplace,Ana López
+2026-05-05,Tablet Air 11,Electrónica,Valencia,88,549,Online,Luis Pérez
+2026-05-17,Disco SSD 1TB,Componentes,Bilbao,130,99,Tienda,Diego Ramos
+2026-05-08,Monitor 27,Electrónica,Madrid,74,269,Online,Sofía Vega
+2026-05-28,Auriculares Pro,Audio,Barcelona,175,132,Distribuidor,Carlos Ruiz
+2026-05-11,Teclado Mecánico,Accesorios,Bilbao,145,69,Tienda,María Gil
+2026-05-25,Impresora Láser,Oficina,Sevilla,62,199,Online,Diego Ramos
+2026-05-07,Silla Ergonómica,Oficina,Valencia,54,319,Distribuidor,Ana López
