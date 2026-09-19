@@ -1,425 +1,428 @@
-import hashlib
-import os
-import re
-import time
-import unicodedata
+"""Agente de Análisis de Datos — interfaz Streamlit.
+
+Este fichero es solo presentación y estado de sesión. Toda la lógica vive en
+``src/agent/`` para poder probarla sin levantar Streamlit.
+"""
+
+from __future__ import annotations
+
+import logging
+import sys
 from pathlib import Path
-from typing import Any
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+if str(PROJECT_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 import pandas as pd
 import streamlit as st
-from dotenv import load_dotenv
 
-from src.ai_engine import ask_llm, run_generated_code
-from src.local_engine import ask_local
-from src.ollama_engine import ask_ollama, run_generated_code as run_generated_code_ollama
-from src.visualizer import build_chart, infer_chart_spec
+from agent import __version__
+from agent.config import get_settings
+from agent.engines import ENGINES, ResultCache, run_analysis
+from agent.export import safe_filename, to_csv_bytes
+from agent.llm import build_schema_context
+from agent.loader import Dataset
+from agent.models import AgentError
+from agent.profiling import profile
+from agent.redaction import redacted_columns
+from agent.rules_engine import suggested_questions
+from agent.ui import components as ui
+from agent.ui import theme
 
+SETTINGS = get_settings()
 
-PROJECT_ROOT = Path(__file__).resolve().parent
-load_dotenv(dotenv_path=PROJECT_ROOT / ".env")
-
-st.set_page_config(page_title="Agente de Análisis de Datos", layout="wide")
-
-st.markdown(
-    """
-    <style>
-    .hero-box {
-        border: 1px solid rgba(120,120,120,0.25);
-        border-radius: 14px;
-        padding: 18px;
-        margin-bottom: 12px;
-        background: linear-gradient(135deg, rgba(34,139,230,0.08), rgba(16,185,129,0.08));
-    }
-    .muted { opacity: 0.8; }
-    </style>
-    """,
-    unsafe_allow_html=True,
+logging.basicConfig(
+    level=getattr(logging, SETTINGS.log_level, logging.INFO),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 
+st.set_page_config(
+    page_title="Agente de Análisis de Datos",
+    page_icon="📊",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+theme.inject()
 
-def _normalize_text(value: str) -> str:
-    text = str(value or "").lower().strip()
-    text = unicodedata.normalize("NFKD", text)
-    text = "".join(ch for ch in text if not unicodedata.combining(ch))
-    return re.sub(r"\s+", " ", text)
 
-
-def _extract_month_num(question: str) -> int | None:
-    months = {
-        "enero": 1,
-        "febrero": 2,
-        "marzo": 3,
-        "abril": 4,
-        "mayo": 5,
-        "junio": 6,
-        "julio": 7,
-        "agosto": 8,
-        "septiembre": 9,
-        "setiembre": 9,
-        "octubre": 10,
-        "noviembre": 11,
-        "diciembre": 12,
+# --------------------------------------------------------------------------- #
+# Estado de sesión
+# --------------------------------------------------------------------------- #
+def _init_state() -> None:
+    defaults = {
+        "chat_history": [],
+        "pending_question": None,
+        "cache": ResultCache(SETTINGS.cache_max_entries),
+        "dataset_key": None,
     }
-    q = _normalize_text(question)
-    for name, month_num in months.items():
-        if name in q:
-            return month_num
-    return None
+    for key, value in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = value
 
 
-def _find_date_col(df: pd.DataFrame) -> str | None:
-    for col in df.columns:
-        if _normalize_text(col) in {"fecha", "date", "datetime", "timestamp"}:
-            return col
-    for col in df.columns:
-        if pd.api.types.is_datetime64_any_dtype(df[col]):
-            return col
-    return None
+_init_state()
 
 
-@st.cache_data
-def read_uploaded_file(uploaded_file) -> pd.DataFrame:
-    size_mb = uploaded_file.size / (1024 * 1024)
-    if size_mb > 50:
-        raise ValueError("Archivo demasiado grande. Máximo permitido: 50 MB.")
+@st.cache_data(show_spinner=False, max_entries=4)
+def _load_dataset(payload: bytes, filename: str) -> Dataset:
+    """Cachea por *contenido* del fichero, no por el objeto de Streamlit."""
+    from agent.loader import load_dataframe
 
-    filename = uploaded_file.name.lower()
-    if filename.endswith(".csv"):
-        try:
-            return pd.read_csv(uploaded_file)
-        except UnicodeDecodeError:
-            uploaded_file.seek(0)
-            return pd.read_csv(uploaded_file, encoding="latin1")
-    return pd.read_excel(uploaded_file)
+    return load_dataframe(payload, filename, SETTINGS)
 
 
-def _dataset_fingerprint(df: pd.DataFrame) -> str:
-    sample = df.head(30).to_json(orient="split", date_format="iso")
-    raw = f"{tuple(df.columns)}|{df.shape}|{sample}"
-    return hashlib.md5(raw.encode("utf-8")).hexdigest()
-
-
-def _data_quality(df: pd.DataFrame) -> pd.DataFrame:
-    return pd.DataFrame(
-        {
-            "columna": df.columns,
-            "tipo": [str(df[c].dtype) for c in df.columns],
-            "nulos": [int(df[c].isna().sum()) for c in df.columns],
-            "pct_nulos": [round(float(df[c].isna().mean() * 100), 2) for c in df.columns],
-            "valores_unicos": [int(df[c].nunique(dropna=True)) for c in df.columns],
-        }
-    ).sort_values("nulos", ascending=False)
-
-
-def _enforce_most_sold_answer(
-    question: str,
-    source_df: pd.DataFrame,
-    analysis: str,
-    result_df: pd.DataFrame,
-    chart_spec: dict[str, Any],
-) -> tuple[str, pd.DataFrame, dict[str, Any]]:
-    q = _normalize_text(question)
-    asks_most_sold = "mas vendido" in q or "mas vendidos" in q
-    if not asks_most_sold:
-        return analysis, result_df, chart_spec
-
-    if not {"producto", "unidades"}.issubset(source_df.columns):
-        return analysis, result_df, chart_spec
-
-    if "producto" in result_df.columns and "unidades" in result_df.columns and not result_df.empty:
-        return analysis, result_df, chart_spec
-
-    fixed = source_df.copy()
-    month_num = _extract_month_num(question)
-    date_col = _find_date_col(fixed)
-    month_label = ""
-    if month_num and date_col is not None:
-        fixed[date_col] = pd.to_datetime(fixed[date_col], errors="coerce")
-        fixed = fixed[fixed[date_col].dt.month == month_num]
-        month_label = " en el mes solicitado"
-
-    rebuilt = (
-        fixed.groupby("producto", as_index=False)["unidades"]
-        .sum()
-        .sort_values("unidades", ascending=False)
-        .head(10)
-    )
-    if rebuilt.empty:
-        return analysis, result_df, chart_spec
-
-    top_product = str(rebuilt.iloc[0]["producto"])
-    top_units = float(rebuilt.iloc[0]["unidades"])
-    fixed_analysis = (
-        f"Producto(s) más vendido(s){month_label}: {top_product} lidera con {top_units:.0f} unidades. "
-        f"Te muestro el top para contexto."
-    )
-    fixed_chart = {"type": "bar", "x": "producto", "y": "unidades", "title": "Top productos por unidades"}
-    return fixed_analysis, rebuilt, fixed_chart
-
-
-def run_analysis(question: str, df: pd.DataFrame, mode: str) -> dict[str, Any]:
-    normalized_q = _normalize_text(question)
-    cache_key = f"{mode}|{normalized_q}|{_dataset_fingerprint(df)}"
-
-    if cache_key in st.session_state.analysis_cache:
-        cached = dict(st.session_state.analysis_cache[cache_key])
-        cached["cached"] = True
-        return cached
-
-    started = time.perf_counter()
-    generated_code = ""
-
-    if mode == "OpenAI API":
-        llm_output = ask_llm(question, df)
-        analysis = llm_output.analysis
-        generated_code = llm_output.code
-        result_df = run_generated_code(df, llm_output.code)
-        chart_spec = llm_output.chart or infer_chart_spec(result_df)
-    elif mode == "IA gratis (Ollama local)":
-        llm_output = ask_ollama(question, df)
-        analysis = llm_output.analysis
-        generated_code = llm_output.code
-        result_df = run_generated_code_ollama(df, llm_output.code)
-        chart_spec = llm_output.chart or infer_chart_spec(result_df)
-    else:
-        local_output = ask_local(question, df)
-        analysis = local_output.analysis
-        result_df = local_output.result_df
-        chart_spec = local_output.chart or infer_chart_spec(result_df)
-
-    analysis, result_df, chart_spec = _enforce_most_sold_answer(
-        question=question,
-        source_df=df,
-        analysis=analysis,
-        result_df=result_df,
-        chart_spec=chart_spec,
-    )
-
-    elapsed_ms = int((time.perf_counter() - started) * 1000)
-    response = {
-        "analysis": analysis,
-        "result_df": result_df,
-        "chart_spec": chart_spec,
-        "elapsed_ms": elapsed_ms,
-        "mode": mode,
-        "cached": False,
-        "generated_code": generated_code,
-    }
-    st.session_state.analysis_cache[cache_key] = response
-    return response
-
-
-if "chat_history" not in st.session_state:
+def _reset_conversation() -> None:
     st.session_state.chat_history = []
-if "pending_question" not in st.session_state:
     st.session_state.pending_question = None
-if "analysis_cache" not in st.session_state:
-    st.session_state.analysis_cache = {}
 
 
-st.markdown(
-    """
-    <div class="hero-box">
-      <h2 style="margin:0;">📊 Agente de Análisis de Datos con IA</h2>
-      <p class="muted" style="margin:8px 0 0 0;">Carga CSV/Excel, conversa en lenguaje natural y obtén respuestas con tabla, gráfico y trazabilidad del análisis.</p>
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
+# --------------------------------------------------------------------------- #
+# Barra lateral
+# --------------------------------------------------------------------------- #
+def render_sidebar() -> dict[str, object]:
+    with st.sidebar:
+        st.markdown("### Configuración")
+
+        engine_labels = [engine.label for engine in ENGINES]
+        engine_label = st.radio("Motor de análisis", engine_labels, index=0)
+        engine = next(e for e in ENGINES if e.label == engine_label)
+        st.caption(engine.description)
+
+        if engine.key == "openai":
+            if SETTINGS.has_openai_key:
+                st.success(f"Modelo: `{SETTINGS.openai_model}`", icon=":material/check_circle:")
+            else:
+                st.error(
+                    "Falta `OPENAI_API_KEY` en el `.env`. Este modo no funcionará.",
+                    icon=":material/key_off:",
+                )
+        elif engine.key == "ollama":
+            st.info(f"Modelo local: `{SETTINGS.ollama_model}`", icon=":material/computer:")
+
+        if engine.key != "rules":
+            with st.expander("Privacidad de los datos", expanded=False):
+                destination = "OpenAI" if engine.key == "openai" else "tu instancia local de Ollama"
+                st.markdown(
+                    f"Se envían a **{destination}**: nombres de columna, tipos, número de filas "
+                    f"y rangos mínimo/máximo."
+                )
+                if SETTINGS.llm_sample_rows > 0:
+                    st.markdown(
+                        f"Además, **{SETTINGS.llm_sample_rows} filas de muestra**"
+                        + (
+                            " con los datos personales enmascarados."
+                            if SETTINGS.llm_redact_pii
+                            else " **sin enmascarar** (`LLM_REDACT_PII=false`)."
+                        )
+                    )
+                else:
+                    st.markdown("**No se envía ninguna fila de datos** (`LLM_SAMPLE_ROWS=0`).")
+                st.caption(
+                    "Ajusta `LLM_SAMPLE_ROWS` y `LLM_REDACT_PII` en el `.env`. "
+                    "El modo local por reglas no envía nada."
+                )
+
+        st.divider()
+        st.markdown("### Presentación")
+        show_chart = st.toggle("Mostrar gráficos", value=True)
+        show_code = st.toggle(
+            "Mostrar el código generado",
+            value=False,
+            help="Útil para auditar qué calculó realmente el modelo.",
+        )
+        max_rows = st.select_slider(
+            "Filas por tabla",
+            options=[25, 50, 100, 250, 500, 1000],
+            value=100,
+        )
+
+        st.divider()
+        cache: ResultCache = st.session_state.cache
+        st.caption(f"Respuestas en caché: {len(cache)} / {SETTINGS.cache_max_entries}")
+        left, right = st.columns(2)
+        if left.button("Limpiar chat", width=ui.STRETCH):
+            _reset_conversation()
+            st.rerun()
+        if right.button("Limpiar caché", width=ui.STRETCH):
+            cache.clear()
+            st.rerun()
+
+        st.caption(f"v{__version__}")
+
+    return {
+        "engine_key": engine.key,
+        "show_chart": show_chart,
+        "show_code": show_code,
+        "max_rows": max_rows,
+    }
 
 
-with st.sidebar:
-    st.header("⚙️ Configuración")
-    mode = st.radio(
-        "Modo de análisis",
-        options=["IA gratis (Ollama local)", "Gratis (local)", "OpenAI API"],
-        help="IA gratis usa Ollama local sin costo por API.",
+# --------------------------------------------------------------------------- #
+# Pestañas
+# --------------------------------------------------------------------------- #
+def render_chat_tab(dataset: Dataset, options: dict[str, object], dark_mode: bool) -> None:
+    df = dataset.frame
+
+    if not st.session_state.chat_history:
+        st.caption("Sugerencias basadas en las columnas de tu dataset:")
+        suggestions = suggested_questions(df, limit=4)
+        columns = st.columns(2)
+        for index, suggestion in enumerate(suggestions):
+            if columns[index % 2].button(suggestion, key=f"sug_{index}", width=ui.STRETCH):
+                st.session_state.pending_question = suggestion
+
+    for index, message in enumerate(st.session_state.chat_history):
+        with st.chat_message(message["role"]):
+            if message["role"] == "user":
+                st.markdown(message["content"])
+            else:
+                ui.render_result(
+                    message["result"],
+                    key=f"hist_{index}",
+                    max_rows=int(options["max_rows"]),
+                    show_chart=bool(options["show_chart"]),
+                    show_code=bool(options["show_code"]),
+                    dark_mode=dark_mode,
+                )
+
+    typed = st.chat_input("Pregunta algo sobre tus datos…")
+    question = st.session_state.pending_question or typed
+
+    if not question:
+        return
+
+    st.session_state.pending_question = None
+    st.session_state.chat_history.append({"role": "user", "content": question})
+
+    with st.chat_message("user"):
+        st.markdown(question)
+
+    with st.chat_message("assistant"):
+        try:
+            with st.spinner("Analizando…"):
+                result = run_analysis(
+                    question,
+                    df,
+                    str(options["engine_key"]),
+                    cache=st.session_state.cache,
+                    settings=SETTINGS,
+                )
+        except AgentError as exc:
+            st.error(str(exc), icon=":material/error:")
+            st.session_state.chat_history.pop()
+            return
+        except Exception:
+            logging.getLogger(__name__).exception("Fallo inesperado analizando la pregunta")
+            st.error(
+                "Ha ocurrido un error inesperado al analizar la pregunta. "
+                "Revisa los logs del servidor para el detalle.",
+                icon=":material/error:",
+            )
+            st.session_state.chat_history.pop()
+            return
+
+        st.session_state.chat_history.append({"role": "assistant", "result": result})
+        # Se pinta aquí mismo y NO se llama a `st.rerun()`: un rerun vuelve a
+        # ejecutar el script con el botón de sugerencia aún en estado pulsado,
+        # y la pregunta se respondía y renderizaba dos veces. En la siguiente
+        # interacción este mensaje ya sale del bucle del historial.
+        ui.render_result(
+            result,
+            key=f"hist_{len(st.session_state.chat_history) - 1}",
+            max_rows=int(options["max_rows"]),
+            show_chart=bool(options["show_chart"]),
+            show_code=bool(options["show_code"]),
+            dark_mode=dark_mode,
+        )
+
+
+def render_explore_tab(dataset: Dataset, max_rows: int) -> None:
+    df = dataset.frame
+
+    st.markdown("#### Cómo se ha interpretado el dataset")
+    ui.schema_overview(df)
+
+    if dataset.notes:
+        with st.expander("Ajustes aplicados al cargar", expanded=False):
+            for note in dataset.notes:
+                st.markdown(f"- {note}")
+
+    st.markdown("#### Vista de los datos")
+    search = st.text_input(
+        "Filtrar filas",
+        placeholder="Escribe para buscar en todas las columnas de texto…",
+        help="Filtro sencillo por coincidencia de texto; no modifica el dataset original.",
     )
 
-    auto_plot = st.toggle("Mostrar gráfico automáticamente", value=True)
-    max_result_rows = st.slider("Filas máximas por respuesta", min_value=20, max_value=1000, value=300, step=20)
-    show_debug = st.toggle("Mostrar detalles técnicos", value=False)
-
-    if mode == "IA gratis (Ollama local)":
-        ollama_model = os.getenv("OLLAMA_MODEL", "llama3.1:8b")
-        st.info(f"Modelo local: {ollama_model}")
-    elif mode == "OpenAI API":
-        st.info(f"Modelo API: {os.getenv('OPENAI_MODEL', 'gpt-4.1-mini')}")
-        if os.getenv("OPENAI_API_KEY"):
-            st.success("OPENAI_API_KEY detectada")
+    view = df
+    if search.strip():
+        text_columns = [c for c in df.columns if pd.api.types.is_object_dtype(df[c])]
+        if text_columns:
+            mask = pd.Series(False, index=df.index)
+            for column in text_columns:
+                mask |= df[column].astype(str).str.contains(search.strip(), case=False, na=False)
+            view = df[mask]
+            st.caption(f"{len(view):,} de {len(df):,} filas coinciden.")
         else:
-            st.warning("No se detectó OPENAI_API_KEY en .env")
-    else:
-        st.success("Motor local por reglas activo")
+            st.caption("No hay columnas de texto sobre las que filtrar.")
 
-    st.caption(f"Cache activa: {len(st.session_state.analysis_cache)} respuestas")
-    c_clean_1, c_clean_2 = st.columns(2)
-    if c_clean_1.button("Limpiar chat"):
-        st.session_state.chat_history = []
-        st.session_state.pending_question = None
-        st.rerun()
-    if c_clean_2.button("Limpiar cache"):
-        st.session_state.analysis_cache = {}
-        st.rerun()
+    st.dataframe(view.head(max_rows), width=ui.STRETCH, hide_index=True)
+    st.download_button(
+        "Descargar dataset completo (CSV)",
+        data=to_csv_bytes(df),
+        file_name=safe_filename(Path(dataset.name).stem, "_export.csv"),
+        mime="text/csv",
+    )
+    st.caption(
+        "Las descargas se sanean contra inyección de fórmulas: una celda que "
+        "empieza por `=`, `+`, `-` o `@` se escapa para que Excel no la ejecute."
+    )
 
 
-uploaded_file = st.file_uploader("Sube un archivo CSV o Excel", type=["csv", "xlsx", "xls"])
+def render_quality_tab(dataset: Dataset) -> None:
+    report = profile(dataset.frame)
 
-if uploaded_file is None:
-    st.info("Carga un archivo para comenzar.")
-else:
-    try:
-        df = read_uploaded_file(uploaded_file)
+    left, right = st.columns([1, 2])
+    with left:
+        ui.kpi("Calidad estimada", f"{report.score}/100")
+    with right:
+        st.markdown("**Incidencias detectadas**")
+        if report.issues:
+            for issue in report.issues:
+                st.markdown(f"- {issue}")
+        else:
+            st.markdown("- Sin incidencias reseñables.")
 
-        duplicates = int(df.duplicated().sum())
-        total_nulls = int(df.isna().sum().sum())
-        num_cols = len(df.select_dtypes(include="number").columns)
+    st.markdown("#### Perfil por columna")
+    st.dataframe(report.per_column, width=ui.STRETCH, hide_index=True)
 
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Archivo", uploaded_file.name)
-        m2.metric("Filas", f"{len(df):,}")
-        m3.metric("Columnas", f"{len(df.columns)}")
-        m4.metric("Nulos totales", f"{total_nulls:,}")
+    nulls = report.per_column[report.per_column["nulos"] > 0]
+    if not nulls.empty:
+        from agent.models import ChartSpec
 
-        tab_chat, tab_data, tab_quality = st.tabs(["💬 Chat", "🔎 Exploración", "🛡️ Calidad y seguridad"])
+        ui.render_chart(
+            nulls,
+            ChartSpec(type="hbar", x="columna", y="nulos", title="Valores nulos por columna"),
+            key="quality_nulls",
+            dark_mode=theme.is_dark_mode(),
+        )
 
-        with tab_data:
-            st.subheader("Exploración de dataset")
-            st.caption(f"Columnas numéricas: {num_cols} | Filas duplicadas: {duplicates}")
+    st.caption(
+        f"Memoria en uso: {report.memory_mb} MB · "
+        f"{report.duplicate_rows:,} filas duplicadas · {report.total_nulls:,} nulos en total."
+    )
 
-            preview_rows = st.slider(
-                "Filas a mostrar en vista previa",
-                min_value=5,
-                max_value=max(5, len(df)),
-                value=min(25, len(df)),
-                step=1,
-            )
-            st.dataframe(df.head(preview_rows), use_container_width=True)
 
-            csv_data = df.to_csv(index=False).encode("utf-8")
-            st.download_button(
-                "Descargar dataset cargado (CSV)",
-                data=csv_data,
-                file_name=f"{Path(uploaded_file.name).stem}_export.csv",
-                mime="text/csv",
-            )
+def render_security_tab(dataset: Dataset, engine_key: str) -> None:
+    st.markdown("#### Cómo se ejecuta el código generado por IA")
+    st.markdown(
+        "- **Validación estática previa:** lista de *permitidos* derivada de la API pública de "
+        "pandas/numpy. Se rechaza todo lo demás: `import`, `eval`, `exec`, `open`, `while`, "
+        "`lambda`, atributos privados, cualquier `read_*` y cualquier `to_*` que escriba a disco.\n"
+        f"- **Aislamiento de proceso:** el código corre en un subproceso con un límite duro de "
+        f"{SETTINGS.sandbox_timeout_s} s, el entorno sin claves de API y un directorio de trabajo "
+        "temporal. Un bucle infinito mata al hijo, no al servidor.\n"
+        "- **Frontera de datos:** el resultado vuelve como JSON, nunca como *pickle*, para que el "
+        "proceso principal no deserialice objetos influidos por el modelo.\n"
+        f"- **Límites de ingesta:** {SETTINGS.max_upload_mb} MB, "
+        f"{SETTINGS.max_rows:,} filas y {SETTINGS.max_columns} columnas como máximo."
+    )
+    st.info(
+        "Esto es defensa en profundidad, no un sandbox del sistema operativo. Para exponer la app "
+        "a terceros, despliégala en contenedor sin red y con el sistema de ficheros de solo "
+        "lectura (ver `Dockerfile`).",
+        icon=":material/shield:",
+    )
 
-            with st.expander("Ver dataset completo"):
-                st.dataframe(df, use_container_width=True)
+    st.markdown("#### Qué sale de tu equipo")
+    if engine_key == "rules":
+        st.success("Motor local por reglas: **ningún dato sale del equipo**.", icon=":material/lock:")
+        return
 
-        with tab_quality:
-            st.subheader("Calidad y perfil de datos")
-            quality_df = _data_quality(df)
-            st.dataframe(quality_df, use_container_width=True)
+    destination = "la API de OpenAI" if engine_key == "openai" else "tu Ollama local"
+    st.markdown(f"Con el motor seleccionado, esto es **exactamente** lo que se envía a {destination}:")
 
-            if not quality_df.empty and quality_df["nulos"].sum() > 0:
-                st.bar_chart(quality_df.set_index("columna")["nulos"])
+    payload = build_schema_context(
+        dataset.frame,
+        sample_rows=SETTINGS.llm_sample_rows,
+        redact=SETTINGS.llm_redact_pii,
+    )
+    st.json(payload, expanded=False)
 
-            st.markdown("**Medidas de seguridad activas**")
-            st.write(
-                "- Validación de código generado por IA con AST (bloquea imports y operaciones peligrosas).\n"
-                "- Entorno de ejecución restringido con builtins permitidos.\n"
-                "- Límite de tamaño de archivo (50MB).\n"
-                "- Cache local de respuestas para reducir llamadas repetidas a modelos."
-            )
+    treatment = redacted_columns([str(c) for c in dataset.frame.columns])
+    if treatment and SETTINGS.llm_redact_pii:
+        st.caption(
+            "Columnas tratadas antes de enviarse: "
+            + ", ".join(f"`{column}` ({how})" for column, how in treatment.items())
+        )
 
-        with tab_chat:
-            st.subheader("Conversa con tus datos")
 
-            s1, s2 = st.columns(2)
-            if s1.button("¿Cuál fue el producto más vendido en marzo?"):
-                st.session_state.pending_question = "¿Cuál fue el producto más vendido en marzo?"
-            if s2.button("¿Cuántas veces compró Diego Ramos?"):
-                st.session_state.pending_question = "¿Cuántas veces compró Diego Ramos?"
-            s3, s4 = st.columns(2)
-            if s3.button("Según la tendencia, ¿qué se venderá más en 3 meses?"):
-                st.session_state.pending_question = "Según la tendencia, ¿qué se venderá más en 3 meses?"
-            if s4.button("Muéstrame correlaciones entre variables"):
-                st.session_state.pending_question = "Muéstrame correlaciones entre variables"
+# --------------------------------------------------------------------------- #
+# Página
+# --------------------------------------------------------------------------- #
+ui.hero(
+    "Agente de Análisis de Datos",
+    "Sube un CSV o un Excel y pregunta en lenguaje natural. Obtienes la respuesta, la tabla, "
+    "el gráfico y el código que se ejecutó para llegar hasta ahí.",
+)
 
-            for idx, item in enumerate(st.session_state.chat_history):
-                with st.chat_message(item["role"]):
-                    st.write(item["content"])
-                    if item["role"] == "assistant" and "table_data" in item:
-                        table_df = pd.DataFrame(item["table_data"], columns=item.get("table_columns"))
-                        st.dataframe(table_df, use_container_width=True)
+options = render_sidebar()
+dark_mode = theme.is_dark_mode()
 
-                        if auto_plot:
-                            fig = build_chart(table_df, item.get("chart_spec", {}))
-                            if fig is None:
-                                fig = build_chart(table_df, infer_chart_spec(table_df))
-                            if fig is not None:
-                                st.plotly_chart(fig, use_container_width=True)
+uploaded = st.file_uploader(
+    "Archivo de datos",
+    type=["csv", "xlsx", "xls"],
+    help=f"CSV o Excel, hasta {SETTINGS.max_upload_mb} MB.",
+    label_visibility="collapsed",
+)
 
-                        csv_out = table_df.to_csv(index=False).encode("utf-8")
-                        st.download_button(
-                            "Descargar resultado CSV",
-                            data=csv_out,
-                            file_name=f"resultado_{idx + 1}.csv",
-                            mime="text/csv",
-                            key=f"download_result_{idx}",
-                        )
+if uploaded is None:
+    ui.empty_state(
+        "Empieza subiendo un archivo",
+        "CSV o Excel. En la carpeta data/ del repositorio hay datasets de ejemplo para probar la aplicación.",
+    )
+    st.stop()
 
-                        meta = item.get("meta", {})
-                        if meta:
-                            st.caption(
-                                f"Modo: {meta.get('mode', 'N/A')} | Tiempo: {meta.get('elapsed_ms', 0)} ms | Cache: {'sí' if meta.get('cached') else 'no'}"
-                            )
+try:
+    dataset = _load_dataset(uploaded.getvalue(), uploaded.name)
+except AgentError as exc:
+    st.error(str(exc), icon=":material/error:")
+    st.stop()
+except Exception:
+    logging.getLogger(__name__).exception("Fallo leyendo el fichero subido")
+    st.error("No se pudo leer el archivo. ¿Es un CSV o Excel válido?", icon=":material/error:")
+    st.stop()
 
-                        if show_debug and item.get("generated_code"):
-                            with st.expander("Código generado"):
-                                st.code(item["generated_code"], language="python")
+# Cambiar de dataset invalida la conversación: las respuestas ya no aplican.
+dataset_key = f"{uploaded.name}:{len(uploaded.getvalue())}"
+if st.session_state.dataset_key != dataset_key:
+    st.session_state.dataset_key = dataset_key
+    _reset_conversation()
 
-            typed_question = st.chat_input("Escribe tu pregunta sobre los datos...")
-            question_to_run = st.session_state.pending_question or typed_question
+df = dataset.frame
+metrics = st.columns(4)
+metrics[0].metric("Filas", f"{len(df):,}")
+metrics[1].metric("Columnas", f"{len(df.columns):,}")
+metrics[2].metric("Nulos", f"{int(df.isna().sum().sum()):,}")
+metrics[3].metric("Duplicados", f"{int(df.duplicated().sum()):,}")
 
-            if question_to_run:
-                st.session_state.chat_history.append({"role": "user", "content": question_to_run})
-                with st.chat_message("user"):
-                    st.write(question_to_run)
+if dataset.truncated:
+    st.warning(
+        f"El archivo tenía {dataset.source_rows:,} filas; se analizan las primeras "
+        f"{len(df):,} para proteger la memoria del servidor.",
+        icon=":material/warning:",
+    )
 
-                with st.chat_message("assistant"):
-                    with st.spinner("Analizando datos..."):
-                        response = run_analysis(question_to_run, df, mode)
+tab_chat, tab_explore, tab_quality, tab_security = st.tabs(
+    ["Chat", "Exploración", "Calidad", "Seguridad y privacidad"]
+)
 
-                    analysis = response["analysis"]
-                    result_df = response["result_df"].head(max_result_rows)
-                    chart_spec = response["chart_spec"]
-
-                    st.write(analysis)
-                    st.dataframe(result_df, use_container_width=True)
-
-                    if auto_plot:
-                        fig = build_chart(result_df, chart_spec)
-                        if fig is None:
-                            fig = build_chart(result_df, infer_chart_spec(result_df))
-                        if fig is not None:
-                            st.plotly_chart(fig, use_container_width=True)
-                        else:
-                            st.info("No se pudo generar un gráfico para este resultado.")
-
-                    if show_debug and response.get("generated_code"):
-                        with st.expander("Código generado"):
-                            st.code(response["generated_code"], language="python")
-
-                st.session_state.chat_history.append(
-                    {
-                        "role": "assistant",
-                        "content": analysis,
-                        "table_data": result_df.to_dict(orient="records"),
-                        "table_columns": list(result_df.columns),
-                        "chart_spec": chart_spec,
-                        "generated_code": response.get("generated_code", ""),
-                        "meta": {
-                            "mode": response.get("mode"),
-                            "elapsed_ms": response.get("elapsed_ms"),
-                            "cached": response.get("cached"),
-                        },
-                    }
-                )
-                st.session_state.pending_question = None
-                st.rerun()
-
-    except Exception as exc:
-        st.error(f"Error al procesar el archivo o la consulta: {exc}")
+with tab_chat:
+    render_chat_tab(dataset, options, dark_mode)
+with tab_explore:
+    render_explore_tab(dataset, int(options["max_rows"]))
+with tab_quality:
+    render_quality_tab(dataset)
+with tab_security:
+    render_security_tab(dataset, str(options["engine_key"]))

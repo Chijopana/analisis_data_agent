@@ -1,17 +1,38 @@
-# Python cache
+# Python
 __pycache__/
 *.py[cod]
 *.pyo
+*.egg-info/
+build/
+dist/
 
-# Virtual environments
+# Entornos virtuales
 .venv/
 venv/
+env/
 .venv-*/
 
-# Environment files
+# Secretos: nunca versionar
 .env
+.env.*
+!.env.example
+.streamlit/secrets.toml
 
-# Tooling
+# Herramientas
 .pytest_cache/
 .mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+coverage.xml
+
+# Editores / SO
+.vscode/
+.idea/
 .DS_Store
+Thumbs.db
+
+# Salidas locales
+*_export.csv
+*.xlsx
+!data/*.xlsx

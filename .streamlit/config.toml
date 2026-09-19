@@ -1,0 +1,22 @@
+# Configuración del servidor Streamlit.
+# Nota: el límite de subida se aplica AQUÍ, antes de que el fichero llegue a
+# memoria. La comprobación en Python es la segunda línea de defensa.
+
+[server]
+maxUploadSize = 50
+maxMessageSize = 60
+enableXsrfProtection = true
+enableCORS = true
+headless = true
+
+[browser]
+gatherUsageStats = false
+
+[client]
+showErrorDetails = "none"   # no filtrar trazas al navegador en producción
+toolbarMode = "minimal"
+
+[theme]
+base = "light"
+primaryColor = "#2a78d6"
+font = "sans-serif"
